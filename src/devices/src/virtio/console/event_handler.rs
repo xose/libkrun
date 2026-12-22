@@ -86,6 +86,10 @@ impl Console {
         if let Err(e) = self.sigwinch_evt.read() {
             error!("Failed to read the sigwinch event: {e:?}");
         }
+        // On macOS, EventFd is backed by a pipe so multiple coalesced SIGWINCH signals
+        // can leave additional 8-byte tokens queued; drain them all in one pass.
+        #[cfg(target_os = "macos")]
+        while self.sigwinch_evt.read().is_ok() {}
 
         for i in 0..self.ports.len() {
             if let Some(term) = self.ports[i].terminal() {
@@ -159,6 +163,8 @@ impl Subscriber for Console {
             if let Err(e) = self.sigwinch_evt.read() {
                 error!("Failed to read the sigwinch event: {e:?}");
             }
+            #[cfg(target_os = "macos")]
+            while self.sigwinch_evt.read().is_ok() {}
             debug!("console: SIGWINCH ignored, the device is not activated");
         } else {
             warn!("console: The device is not yet activated. Spurious event received: {source:?}");

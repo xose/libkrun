@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 #[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
 use std::os::fd::OwnedFd;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::fd::RawFd;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -249,7 +249,7 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
 
     /// Register a SIGWINCH signal handler that writes to the given fd.
     /// Typically used by the console device.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn register_sigwinch(&mut self, fd: RawFd) -> Result<(), ConfigurationError> {
         crate::vmm::signal_handler::register_sigwinch_handler(fd)
             .map_err(os_error("register the SIGWINCH handler"))
@@ -1442,7 +1442,7 @@ impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
         ctx.push_exit_observer(console_dev.clone());
         ctx.subscribe_events(console_dev.clone())?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         ctx.register_sigwinch(console_dev.lock().unwrap().get_sigwinch_fd())?;
 
         ctx.register(console_dev)?;

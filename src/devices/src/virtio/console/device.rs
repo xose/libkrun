@@ -2,8 +2,10 @@ use std::cmp;
 use std::io::Write;
 use std::iter::zip;
 use std::mem::{size_of, size_of_val};
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::RawFd;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use utils::windows::{AsRawFd, RawFd};
@@ -116,7 +118,14 @@ impl Console {
     }
 
     pub fn get_sigwinch_fd(&self) -> RawFd {
-        self.sigwinch_evt.as_raw_fd()
+        #[cfg(target_os = "macos")]
+        {
+            self.sigwinch_evt.get_write_fd()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.sigwinch_evt.as_raw_fd()
+        }
     }
 
     pub fn update_console_size(&mut self, port_id: u32, cols: u16, rows: u16) {
