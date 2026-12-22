@@ -265,24 +265,36 @@ impl Console {
         }
 
         for port_id in ports_to_start {
-            log::trace!("Starting port io for port {port_id}");
+            if port_id >= self.ports.len() {
+                log::error!("VIRTIO_CONSOLE_PORT_OPEN for invalid port {port_id}");
+                continue;
+            }
+
             let rx_idx = port_id_to_queue_idx(QueueDirection::Rx, port_id);
             let tx_idx = port_id_to_queue_idx(QueueDirection::Tx, port_id);
 
-            // Take ownership of port queues - they are moved to the port.
-            let rx_queue = self.queues[rx_idx]
-                .take()
-                .expect("port rx queue should exist")
-                .queue;
-            let tx_queue = self.queues[tx_idx]
-                .take()
-                .expect("port tx queue should exist")
-                .queue;
+            // Take ownership of port queues if available (first open after device activation,
+            // including UEFI -> Linux re-activation where activate() supplies fresh queues).
+            // If the guest closes and reopens a port without resetting the device (e.g.
+            // qemu-guest-agent restarting), the port is already active and owns its queues.
+            let (Some(rx_dev_queue), Some(tx_dev_queue)) =
+                (self.queues[rx_idx].take(), self.queues[tx_idx].take())
+            else {
+                if self.ports[port_id].is_active() {
+                    log::debug!("Guest reopened already-active port {port_id}");
+                    self.ports[port_id].notify_rx();
+                    self.ports[port_id].notify_tx();
+                } else {
+                    log::warn!("Port {port_id} queues unavailable; skipping start");
+                }
+                continue;
+            };
 
+            log::trace!("Starting port io for port {port_id}");
             self.ports[port_id].start(
                 mem.clone(),
-                rx_queue,
-                tx_queue,
+                rx_dev_queue.queue,
+                tx_dev_queue.queue,
                 interrupt.clone(),
                 self.control.clone(),
             );
