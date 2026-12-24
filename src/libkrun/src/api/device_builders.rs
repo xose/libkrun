@@ -5,7 +5,10 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
+#[cfg(all(
+    any(feature = "net", feature = "gpu", target_arch = "aarch64"),
+    unix
+))]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::fd::RawFd;
@@ -31,6 +34,8 @@ use devices::display::MAX_DISPLAYS;
 #[cfg(any(feature = "gpu", all(feature = "vhost-user", target_os = "linux")))]
 use devices::display::NoopDisplayBackend;
 use devices::legacy::IrqChip;
+#[cfg(all(unix, target_arch = "aarch64"))]
+use devices::legacy::{UefiVars, UefiVarsBackend};
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
@@ -186,6 +191,28 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<(), ConfigurationError> {
         (self.register_fn)(self.vmm, self.intc.clone(), device)
+    }
+
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    pub(crate) fn register_uefi_vars(
+        &mut self,
+        device: Arc<Mutex<UefiVars>>,
+    ) -> Result<(), ConfigurationError> {
+        use crate::vmm::device_manager::mmio::Error as MmioError;
+
+        self.vmm
+            .mmio_device_manager
+            .register_mmio_uefi_vars(device)
+            .map_err(|e| match e {
+                MmioError::DuplicateUefiVars => ConfigurationError::invalid_arg(
+                    "devices",
+                    "only one UEFI variable store device can be attached",
+                ),
+                other => ConfigurationError::Internal(
+                    format!("cannot register the uefi-vars device on the MMIO bus: {other}").into(),
+                ),
+            })?;
+        Ok(())
     }
 
     /// Subscribe a device to the event loop for epoll-based I/O.
@@ -2594,6 +2621,57 @@ impl<'vmm> AttachDevice<'vmm> for InputDevice {
     }
 }
 
+/// A QEMU-compatible paravirtual UEFI variable store (`uefi-vars-sysbus`) device
+/// backed by an external helper process over a Unix stream socket.
+#[cfg(all(unix, target_arch = "aarch64"))]
+pub struct UefiVarsDevice {
+    backend: UefiVarsBackend,
+}
+
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(send, cfg = "all(unix, target_arch = \"aarch64\")")
+)]
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, target_arch = "aarch64")))]
+impl UefiVarsDevice {
+    /// Create a UEFI variable store device connected to a helper listening at `path`.
+    pub fn new_unixstream_path(path: &Path) -> Result<Self, ConfigurationError> {
+        Ok(Self {
+            backend: UefiVarsBackend::UnixstreamPath(PathBuf::from(path)),
+        })
+    }
+
+    /// Create a UEFI variable store device from a connected Unix stream socket fd.
+    ///
+    /// Takes ownership of `fd`; the caller must not close it after this call.
+    pub fn new_unixstream_fd(fd: OwnedFd) -> Result<Self, ConfigurationError> {
+        Ok(Self {
+            backend: UefiVarsBackend::UnixstreamFd(fd),
+        })
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+impl sealed::Device for UefiVarsDevice {}
+
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(cfg = "all(unix, target_arch = \"aarch64\")")
+)]
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, target_arch = "aarch64")))]
+impl<'vmm> AttachDevice<'vmm> for UefiVarsDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let device = UefiVars::new(self.backend, ctx.guest_memory().clone()).map_err(|e| {
+            ConfigurationError::Internal(format!("cannot initialize uefi-vars device: {e}").into())
+        })?;
+        ctx.register_uefi_vars(Arc::new(Mutex::new(device)))
+    }
+}
+
 /// Walk parent directory components in a virtual entry tree, returning the
 /// children vec of the deepest parent.
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -2867,5 +2945,22 @@ mod gpu_tests {
 
         gpu.set_render_server_fd(None);
         assert_eq!(peer2.read(&mut buf).unwrap(), 0);
+    }
+}
+
+#[cfg(all(test, unix, target_arch = "aarch64"))]
+mod uefi_vars_device_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn dropping_inactive_device_closes_socket_fd() {
+        let _path_dev = UefiVarsDevice::new_unixstream_path(Path::new("/tmp/uefi.sock")).unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let fd_dev = UefiVarsDevice::new_unixstream_fd(OwnedFd::from(client)).unwrap();
+        drop(fd_dev);
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
     }
 }

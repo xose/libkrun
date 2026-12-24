@@ -33,6 +33,9 @@ pub enum Error {
     EventFd(io::Error),
     /// No more IRQs are available.
     IrqsExhausted,
+    /// A UEFI variable store device is already registered.
+    #[cfg(target_arch = "aarch64")]
+    DuplicateUefiVars,
 }
 
 impl fmt::Display for Error {
@@ -47,6 +50,10 @@ impl fmt::Display for Error {
             }
             Error::EventFd(ref e) => write!(f, "failed to create or clone event descriptor: {e}"),
             Error::IrqsExhausted => write!(f, "no more IRQs are available"),
+            #[cfg(target_arch = "aarch64")]
+            Error::DuplicateUefiVars => {
+                write!(f, "only one uefi-vars device can be registered")
+            }
         }
     }
 }
@@ -254,6 +261,37 @@ impl MMIODeviceManager {
         }
 
         Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn register_mmio_uefi_vars(
+        &mut self,
+        device: Arc<Mutex<devices::legacy::UefiVars>>,
+    ) -> Result<u64> {
+        if self
+            .device_info
+            .iter()
+            .any(|(device_type, _)| *device_type == DeviceType::UefiVars)
+        {
+            return Err(Error::DuplicateUefiVars);
+        }
+
+        let addr = self.mmio_base;
+        self.bus
+            .insert(device, addr, MMIO_LEN)
+            .map_err(Error::BusError)?;
+
+        self.device_info.push((
+            DeviceType::UefiVars,
+            MMIODeviceInfo {
+                addr,
+                len: MMIO_LEN,
+                irq: 0,
+            },
+        ));
+        self.mmio_base += MMIO_LEN;
+
+        Ok(addr)
     }
 
     #[cfg(target_arch = "aarch64")]

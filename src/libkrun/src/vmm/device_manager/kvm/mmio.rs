@@ -42,6 +42,9 @@ pub enum Error {
     /// Failed to create vhost-user device.
     #[cfg(all(feature = "vhost-user", target_os = "linux"))]
     VhostUserDevice(io::Error),
+    /// A UEFI variable store device is already registered.
+    #[cfg(target_arch = "aarch64")]
+    DuplicateUefiVars,
 }
 
 impl fmt::Display for Error {
@@ -60,6 +63,10 @@ impl fmt::Display for Error {
             Error::RegisterIrqFd(ref e) => write!(f, "failed to register irqfd: {e}"),
             #[cfg(all(feature = "vhost-user", target_os = "linux"))]
             Error::VhostUserDevice(ref e) => write!(f, "failed to create vhost-user device: {e}"),
+            #[cfg(target_arch = "aarch64")]
+            Error::DuplicateUefiVars => {
+                write!(f, "only one uefi-vars device can be registered")
+            }
         }
     }
 }
@@ -264,6 +271,37 @@ impl MMIODeviceManager {
         self.mmio_base += MMIO_LEN;
 
         Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn register_mmio_uefi_vars(
+        &mut self,
+        device: Arc<Mutex<devices::legacy::UefiVars>>,
+    ) -> Result<u64> {
+        if self
+            .device_info
+            .iter()
+            .any(|(device_type, _)| *device_type == DeviceType::UefiVars)
+        {
+            return Err(Error::DuplicateUefiVars);
+        }
+
+        let addr = self.mmio_base;
+        self.bus
+            .insert(device, addr, MMIO_LEN)
+            .map_err(Error::BusError)?;
+
+        self.device_info.push((
+            DeviceType::UefiVars,
+            MMIODeviceInfo {
+                addr,
+                _len: MMIO_LEN,
+                _irq: 0,
+            },
+        ));
+        self.mmio_base += MMIO_LEN;
+
+        Ok(addr)
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

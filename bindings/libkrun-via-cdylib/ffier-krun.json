@@ -584,6 +584,14 @@
         }
       }
     },
+    "UefiVarsDevice": {
+      "kind": {
+        "handle": {
+          "c_name": "KrunUefiVarsDevice"
+        }
+      },
+      "type_tag": 16777259
+    },
     "VhostUserDevice": {
       "kind": {
         "handle": {
@@ -2584,6 +2592,76 @@
       "cfg": {
         "kind": "target_os",
         "value": "linux"
+      }
+    },
+    {
+      "name": "UefiVarsDevice",
+      "destroy_ffi_name": "krun_uefi_vars_device_destroy",
+      "thread_safety": {
+        "send": true
+      },
+      "methods": [
+        {
+          "name": "new_unixstream_path",
+          "doc": [
+            " Create a UEFI variable store device connected to a helper listening at `path`."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "path",
+              "param_kind": "regular",
+              "type": "Path",
+              "ref_kind": "shared"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "UefiVarsDevice"
+            },
+            "err_type": "ConfigurationError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_uefi_vars_device_new_unixstream_path"
+        },
+        {
+          "name": "new_unixstream_fd",
+          "doc": [
+            " Create a UEFI variable store device from a connected Unix stream socket fd.",
+            "",
+            " Takes ownership of `fd`; the caller must not close it after this call."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "fd",
+              "param_kind": "regular",
+              "type": "OwnedFd"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "UefiVarsDevice"
+            },
+            "err_type": "ConfigurationError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_uefi_vars_device_new_unixstream_fd"
+        }
+      ],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "unix"
+          },
+          {
+            "kind": "target_arch",
+            "value": "aarch64"
+          }
+        ]
       }
     },
     {
@@ -6061,6 +6139,29 @@
       "cfg": {
         "kind": "target_os",
         "value": "linux"
+      }
+    },
+    {
+      "trait_name": "AttachDevice",
+      "struct_name": "UefiVarsDevice",
+      "lifetimes": [
+        "vmm"
+      ],
+      "trait_lifetime_args": [
+        "vmm"
+      ],
+      "methods": [],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "unix"
+          },
+          {
+            "kind": "target_arch",
+            "value": "aarch64"
+          }
+        ]
       }
     },
     {
