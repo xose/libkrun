@@ -54,8 +54,9 @@ static void print_help(char *const name)
     fprintf(stderr,
         "Usage: %s [OPTIONS] EFI_FW DISK\n"
         "OPTIONS: \n"
-        "        -h    --help                Show help\n"
-        "              --passt-socket=PATH   Connect to passt socket at PATH"
+        "        -h    --help                    Show help\n"
+        "              --passt-socket=PATH       Connect to passt socket at PATH\n"
+        "              --uefi-vars-socket=PATH   Connect to uefi-vars helper socket at PATH\n"
         "\n"
         "EFI_FW: path to the EFI firmware to be loaded\n"
         "DISK:   path to the vm's disk image in raw format\n",
@@ -66,12 +67,14 @@ static void print_help(char *const name)
 static const struct option long_options[] = {
     { "help", no_argument, NULL, 'h' },
     { "passt-socket", required_argument, NULL, 'P' },
+    { "uefi-vars-socket", required_argument, NULL, 'U' },
     { NULL, 0, NULL, 0 }
 };
 
 struct cmdline {
     bool show_help;
     char const *passt_socket_path;
+    char const *uefi_vars_socket_path;
     char const *efi_fw;
     char const *disk_image;
 };
@@ -84,6 +87,7 @@ bool parse_cmdline(int argc, char *const argv[], struct cmdline *cmdline)
     *cmdline = (struct cmdline){
         .show_help = false,
         .passt_socket_path = "/tmp/network.sock",
+        .uefi_vars_socket_path = NULL,
         .efi_fw = NULL,
         .disk_image = NULL,
     };
@@ -98,6 +102,9 @@ bool parse_cmdline(int argc, char *const argv[], struct cmdline *cmdline)
             return true;
         case 'P':
             cmdline->passt_socket_path = optarg;
+            break;
+        case 'U':
+            cmdline->uefi_vars_socket_path = optarg;
             break;
         case '?':
             return false;
@@ -232,6 +239,14 @@ int main(int argc, char *const argv[])
         CHECK(KrunBalloonDevice balloon = krun_balloon_device_new(&krun_err));
         krun_mmio_device_manager_add(devices, balloon);
     }
+
+#if defined(__aarch64__)
+    if (cmdline.uefi_vars_socket_path) {
+        CHECK(KrunUefiVarsDevice uefi_vars = krun_uefi_vars_device_new_unixstream_path(
+            KRUN_PATH(cmdline.uefi_vars_socket_path), &krun_err));
+        krun_mmio_device_manager_add(devices, uefi_vars);
+    }
+#endif
 
     // Build the VM.
     KrunVmmBuilder builder = krun_vmm_builder_new();
