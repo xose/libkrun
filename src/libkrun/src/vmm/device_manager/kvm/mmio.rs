@@ -42,6 +42,9 @@ pub enum Error {
     /// Failed to create vhost-user device.
     #[cfg(all(feature = "vhost-user", target_os = "linux"))]
     VhostUserDevice(io::Error),
+    /// A TPM device is already registered.
+    #[cfg(target_arch = "aarch64")]
+    DuplicateTpm,
     /// A UEFI variable store device is already registered.
     #[cfg(target_arch = "aarch64")]
     DuplicateUefiVars,
@@ -63,6 +66,10 @@ impl fmt::Display for Error {
             Error::RegisterIrqFd(ref e) => write!(f, "failed to register irqfd: {e}"),
             #[cfg(all(feature = "vhost-user", target_os = "linux"))]
             Error::VhostUserDevice(ref e) => write!(f, "failed to create vhost-user device: {e}"),
+            #[cfg(target_arch = "aarch64")]
+            Error::DuplicateTpm => {
+                write!(f, "only one TPM device can be registered")
+            }
             #[cfg(target_arch = "aarch64")]
             Error::DuplicateUefiVars => {
                 write!(f, "only one uefi-vars device can be registered")
@@ -271,6 +278,38 @@ impl MMIODeviceManager {
         self.mmio_base += MMIO_LEN;
 
         Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn register_mmio_tpm(
+        &mut self,
+        device: Arc<Mutex<devices::legacy::TpmTis>>,
+    ) -> Result<u64> {
+        if self
+            .device_info
+            .iter()
+            .any(|(device_type, _)| *device_type == DeviceType::Tpm)
+        {
+            return Err(Error::DuplicateTpm);
+        }
+
+        let addr = self.mmio_base;
+        let len = devices::legacy::TPM_TIS_MMIO_SIZE;
+        self.bus
+            .insert(device, addr, len)
+            .map_err(Error::BusError)?;
+
+        self.device_info.push((
+            DeviceType::Tpm,
+            MMIODeviceInfo {
+                addr,
+                _len: len,
+                _irq: 0,
+            },
+        ));
+        self.mmio_base += len;
+
+        Ok(addr)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -653,5 +692,97 @@ mod tests {
         };
         assert_eq!(devices[0], (first, arch::IRQ_BASE));
         assert_eq!(devices[1], (first + MMIO_LEN, arch::IRQ_BASE + 1));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_register_mmio_tpm_and_duplicate() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        use std::{env, fs, process, thread};
+
+        use devices::legacy::{TPM_TIS_MMIO_SIZE, TpmBackend, TpmTis};
+
+        assert_eq!(
+            format!("{}", Error::DuplicateTpm),
+            "only one TPM device can be registered"
+        );
+
+        let Ok(status) = Command::new("swtpm")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+
+        let tmp = env::temp_dir().join(format!("libkrun-mmio-tpm-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let spawn_swtpm = |name: &str| {
+            let dir = tmp.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("swtpm.sock");
+            let child = Command::new("swtpm")
+                .args([
+                    "socket",
+                    "--tpmstate",
+                    &format!("dir={}", dir.display()),
+                    "--ctrl",
+                    &format!("type=unixio,path={}", sock.display()),
+                    "--tpm2",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !sock.exists() && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sock.exists());
+            (child, sock)
+        };
+
+        let (mut child1, sock1) = spawn_swtpm("tpm1");
+        let (mut child2, sock2) = spawn_swtpm("tpm2");
+
+        let mut base = 0x0a00_0000;
+        let mut device_manager = MMIODeviceManager::new(
+            &mut base,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
+        let start_addr = device_manager.mmio_base;
+
+        let tpm1 = Arc::new(Mutex::new(
+            TpmTis::new(TpmBackend::UnixstreamPath(sock1)).unwrap(),
+        ));
+        let addr = device_manager.register_mmio_tpm(tpm1).unwrap();
+        assert_eq!(addr, start_addr);
+        assert_eq!(device_manager.mmio_base, start_addr + TPM_TIS_MMIO_SIZE);
+        let (dev_type, info) = &device_manager.device_info[0];
+        assert_eq!(*dev_type, DeviceType::Tpm);
+        assert_eq!(info.addr, start_addr);
+        assert_eq!(info._len, TPM_TIS_MMIO_SIZE);
+        assert_eq!(info._irq, 0);
+
+        let tpm2 = Arc::new(Mutex::new(
+            TpmTis::new(TpmBackend::UnixstreamPath(sock2)).unwrap(),
+        ));
+        assert!(matches!(
+            device_manager.register_mmio_tpm(tpm2),
+            Err(Error::DuplicateTpm)
+        ));
+
+        let _ = child1.kill();
+        let _ = child1.wait();
+        let _ = child2.kill();
+        let _ = child2.wait();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

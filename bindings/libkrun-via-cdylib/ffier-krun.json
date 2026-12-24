@@ -577,6 +577,14 @@
         }
       }
     },
+    "TpmDevice": {
+      "kind": {
+        "handle": {
+          "c_name": "KrunTpmDevice"
+        }
+      },
+      "type_tag": 16777260
+    },
     "TsiFlags": {
       "kind": {
         "bitflags": {
@@ -2592,6 +2600,76 @@
       "cfg": {
         "kind": "target_os",
         "value": "linux"
+      }
+    },
+    {
+      "name": "TpmDevice",
+      "destroy_ffi_name": "krun_tpm_device_destroy",
+      "thread_safety": {
+        "send": true
+      },
+      "methods": [
+        {
+          "name": "new_unixstream_path",
+          "doc": [
+            " Create a TPM 2.0 device connected to an `swtpm` control socket listening at `path`."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "path",
+              "param_kind": "regular",
+              "type": "Path",
+              "ref_kind": "shared"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "TpmDevice"
+            },
+            "err_type": "ConfigurationError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_tpm_device_new_unixstream_path"
+        },
+        {
+          "name": "new_unixstream_fd",
+          "doc": [
+            " Create a TPM 2.0 device from a connected `swtpm` control Unix stream socket fd.",
+            "",
+            " Takes ownership of `fd`; the caller must not close it after this call."
+          ],
+          "receiver": "none",
+          "params": [
+            {
+              "name": "fd",
+              "param_kind": "regular",
+              "type": "OwnedFd"
+            }
+          ],
+          "ret": {
+            "return_kind": "result",
+            "ok": {
+              "type": "TpmDevice"
+            },
+            "err_type": "ConfigurationError",
+            "c_convention": "handle_or_null"
+          },
+          "ffi_name": "krun_tpm_device_new_unixstream_fd"
+        }
+      ],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "unix"
+          },
+          {
+            "kind": "target_arch",
+            "value": "aarch64"
+          }
+        ]
       }
     },
     {
@@ -6139,6 +6217,29 @@
       "cfg": {
         "kind": "target_os",
         "value": "linux"
+      }
+    },
+    {
+      "trait_name": "AttachDevice",
+      "struct_name": "TpmDevice",
+      "lifetimes": [
+        "vmm"
+      ],
+      "trait_lifetime_args": [
+        "vmm"
+      ],
+      "methods": [],
+      "cfg": {
+        "kind": "all",
+        "value": [
+          {
+            "kind": "unix"
+          },
+          {
+            "kind": "target_arch",
+            "value": "aarch64"
+          }
+        ]
       }
     },
     {

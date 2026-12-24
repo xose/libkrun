@@ -47,6 +47,8 @@ pub use device_builders::RngDevice;
 #[cfg(target_os = "linux")]
 pub use device_builders::RtcDevice;
 #[cfg(all(unix, target_arch = "aarch64"))]
+pub use device_builders::TpmDevice;
+#[cfg(all(unix, target_arch = "aarch64"))]
 pub use device_builders::UefiVarsDevice;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 pub use device_builders::VhostUserDevice;
@@ -128,6 +130,10 @@ ffier::library_definition!("krun", library_tag = 1,
     crate::api::device_builders::RtcDevice = 27,
     #[cfg(target_os = "linux")]
     crate::api::device_builders::AttachDevice for crate::api::device_builders::RtcDevice,
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    crate::api::device_builders::TpmDevice = 44,
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    crate::api::device_builders::AttachDevice for crate::api::device_builders::TpmDevice,
     #[cfg(all(unix, target_arch = "aarch64"))]
     crate::api::device_builders::UefiVarsDevice = 43,
     #[cfg(all(unix, target_arch = "aarch64"))]

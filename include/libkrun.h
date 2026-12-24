@@ -42,6 +42,7 @@ typedef void* KrunVmmHandle;
 typedef void* KrunBalloonDevice;
 typedef void* KrunRngDevice;
 typedef void* KrunRtcDevice;
+typedef void* KrunTpmDevice;
 typedef void* KrunUefiVarsDevice;
 typedef void* KrunVsockDevice;
 typedef void* KrunBlockDevice;
@@ -51,7 +52,7 @@ typedef void* KrunGpuDevice;
 typedef void* KrunInputDevice;
 typedef void* KrunDisplayInfoWriter;
 typedef void* KrunEventRx;
-typedef void* KrunAttachDevice; /* KrunRtcDevice | KrunUefiVarsDevice | KrunFsDevice | KrunConsoleDevice | KrunBlockDevice | KrunNetDevice | KrunGpuDevice | KrunInputDevice | KrunVhostUserDevice | KrunBalloonDevice | KrunRngDevice | KrunVsockDevice */
+typedef void* KrunAttachDevice; /* KrunRtcDevice | KrunTpmDevice | KrunUefiVarsDevice | KrunFsDevice | KrunConsoleDevice | KrunBlockDevice | KrunNetDevice | KrunGpuDevice | KrunInputDevice | KrunVhostUserDevice | KrunBalloonDevice | KrunRngDevice | KrunVsockDevice */
 typedef void* KrunDeviceManager; /* KrunMmioDeviceManager | KrunPciDeviceManager */
 typedef void* KrunDisplayBackend; /* KrunVtableDisplayBackend */
 typedef void* KrunDisplayContext; /* KrunVtableDisplayContext */
@@ -63,7 +64,7 @@ typedef void* KrunPushStr; /* KrunVtablePushStr */
 #ifndef KRUN_PRIMITIVES_DEFINED
 #define KRUN_PRIMITIVES_DEFINED
 
-typedef void* KrunObject; /* KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunDisplayBackendError | KrunInputBackendError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunUefiVarsDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunVhostUserDevice | KrunGpuDevice | KrunInputDevice | KrunDisplayInfoWriter | KrunEventRx */
+typedef void* KrunObject; /* KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunDisplayBackendError | KrunInputBackendError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunTpmDevice | KrunUefiVarsDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunVhostUserDevice | KrunGpuDevice | KrunInputDevice | KrunDisplayInfoWriter | KrunEventRx */
 
 typedef uint64_t KrunResult;
 #define KRUN_RESULT_SUCCESS 0
@@ -1027,6 +1028,25 @@ typedef void (*krun_rtc_device_destroy_fn)(KrunRtcDevice handle);
 #endif
 
 #if ((defined(__unix__) || defined(__APPLE__)) && (defined(__aarch64__) || defined(_M_ARM64)))
+/* ========================================================================
+ * TpmDevice
+ * ======================================================================== */
+
+/** Create a TPM 2.0 device connected to an `swtpm` control socket listening at `path`. */
+KrunTpmDevice krun_tpm_device_new_unixstream_path(KrunPath path, KrunError* err_out);
+typedef KrunTpmDevice (*krun_tpm_device_new_unixstream_path_fn)(KrunPath path, KrunError* err_out);
+
+/**
+ * Create a TPM 2.0 device from a connected `swtpm` control Unix stream socket fd.
+ *
+ * Takes ownership of `fd`; the caller must not close it after this call.
+ */
+KrunTpmDevice krun_tpm_device_new_unixstream_fd(int fd /* ownership moves to the callee, also on failure */, KrunError* err_out);
+typedef KrunTpmDevice (*krun_tpm_device_new_unixstream_fd_fn)(int fd /* ownership moves to the callee, also on failure */, KrunError* err_out);
+
+void krun_tpm_device_destroy(KrunTpmDevice handle);
+typedef void (*krun_tpm_device_destroy_fn)(KrunTpmDevice handle);
+
 /* ========================================================================
  * UefiVarsDevice
  * ======================================================================== */

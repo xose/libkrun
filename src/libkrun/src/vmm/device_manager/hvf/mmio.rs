@@ -33,6 +33,9 @@ pub enum Error {
     EventFd(io::Error),
     /// No more IRQs are available.
     IrqsExhausted,
+    /// A TPM device is already registered.
+    #[cfg(target_arch = "aarch64")]
+    DuplicateTpm,
     /// A UEFI variable store device is already registered.
     #[cfg(target_arch = "aarch64")]
     DuplicateUefiVars,
@@ -50,6 +53,10 @@ impl fmt::Display for Error {
             }
             Error::EventFd(ref e) => write!(f, "failed to create or clone event descriptor: {e}"),
             Error::IrqsExhausted => write!(f, "no more IRQs are available"),
+            #[cfg(target_arch = "aarch64")]
+            Error::DuplicateTpm => {
+                write!(f, "only one TPM device can be registered")
+            }
             #[cfg(target_arch = "aarch64")]
             Error::DuplicateUefiVars => {
                 write!(f, "only one uefi-vars device can be registered")
@@ -261,6 +268,38 @@ impl MMIODeviceManager {
         }
 
         Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn register_mmio_tpm(
+        &mut self,
+        device: Arc<Mutex<devices::legacy::TpmTis>>,
+    ) -> Result<u64> {
+        if self
+            .device_info
+            .iter()
+            .any(|(device_type, _)| *device_type == DeviceType::Tpm)
+        {
+            return Err(Error::DuplicateTpm);
+        }
+
+        let addr = self.mmio_base;
+        let len = devices::legacy::TPM_TIS_MMIO_SIZE;
+        self.bus
+            .insert(device, addr, len)
+            .map_err(Error::BusError)?;
+
+        self.device_info.push((
+            DeviceType::Tpm,
+            MMIODeviceInfo {
+                addr,
+                len,
+                irq: 0,
+            },
+        ));
+        self.mmio_base += len;
+
+        Ok(addr)
     }
 
     #[cfg(target_arch = "aarch64")]

@@ -35,7 +35,7 @@ use devices::display::MAX_DISPLAYS;
 use devices::display::NoopDisplayBackend;
 use devices::legacy::IrqChip;
 #[cfg(all(unix, target_arch = "aarch64"))]
-use devices::legacy::{UefiVars, UefiVarsBackend};
+use devices::legacy::{TpmBackend, TpmTis, UefiVars, UefiVarsBackend};
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
@@ -191,6 +191,28 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<(), ConfigurationError> {
         (self.register_fn)(self.vmm, self.intc.clone(), device)
+    }
+
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    pub(crate) fn register_tpm(
+        &mut self,
+        device: Arc<Mutex<TpmTis>>,
+    ) -> Result<(), ConfigurationError> {
+        use crate::vmm::device_manager::mmio::Error as MmioError;
+
+        self.vmm
+            .mmio_device_manager
+            .register_mmio_tpm(device)
+            .map_err(|e| match e {
+                MmioError::DuplicateTpm => ConfigurationError::invalid_arg(
+                    "devices",
+                    "only one TPM device can be attached",
+                ),
+                other => ConfigurationError::Internal(
+                    format!("cannot register the TPM device on the MMIO bus: {other}").into(),
+                ),
+            })?;
+        Ok(())
     }
 
     #[cfg(all(unix, target_arch = "aarch64"))]
@@ -2621,6 +2643,60 @@ impl<'vmm> AttachDevice<'vmm> for InputDevice {
     }
 }
 
+/// A TPM 2.0 TIS MMIO device backed by an external `swtpm` process over a
+/// Unix stream control socket.
+#[cfg(all(unix, target_arch = "aarch64"))]
+pub struct TpmDevice {
+    backend: TpmBackend,
+}
+
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(send, cfg = "all(unix, target_arch = \"aarch64\")")
+)]
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, target_arch = "aarch64")))]
+impl TpmDevice {
+    /// Create a TPM 2.0 device connected to an `swtpm` control socket listening at `path`.
+    pub fn new_unixstream_path(path: &Path) -> Result<Self, ConfigurationError> {
+        Ok(Self {
+            backend: TpmBackend::UnixstreamPath(PathBuf::from(path)),
+        })
+    }
+
+    /// Create a TPM 2.0 device from a connected `swtpm` control Unix stream socket fd.
+    ///
+    /// Takes ownership of `fd`; the caller must not close it after this call.
+    pub fn new_unixstream_fd(fd: OwnedFd) -> Result<Self, ConfigurationError> {
+        Ok(Self {
+            backend: TpmBackend::UnixstreamFd(fd),
+        })
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+impl sealed::Device for TpmDevice {}
+
+#[cfg_attr(
+    feature = "ffi",
+    ffier::export(cfg = "all(unix, target_arch = \"aarch64\")")
+)]
+#[cfg_attr(not(feature = "ffi"), cfg(all(unix, target_arch = "aarch64")))]
+impl<'vmm> AttachDevice<'vmm> for TpmDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        let device = TpmTis::new(self.backend).map_err(|e| {
+            ConfigurationError::Internal(format!("cannot initialize TPM device: {e}").into())
+        })?;
+        let device = Arc::new(Mutex::new(device));
+        ctx.register_tpm(device.clone())?;
+        ctx.push_exit_observer(device);
+        Ok(())
+    }
+}
+
 /// A QEMU-compatible paravirtual UEFI variable store (`uefi-vars-sysbus`) device
 /// backed by an external helper process over a Unix stream socket.
 #[cfg(all(unix, target_arch = "aarch64"))]
@@ -2959,6 +3035,23 @@ mod uefi_vars_device_tests {
         let _path_dev = UefiVarsDevice::new_unixstream_path(Path::new("/tmp/uefi.sock")).unwrap();
         let (client, mut peer) = UnixStream::pair().unwrap();
         let fd_dev = UefiVarsDevice::new_unixstream_fd(OwnedFd::from(client)).unwrap();
+        drop(fd_dev);
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    }
+}
+
+#[cfg(all(test, unix, target_arch = "aarch64"))]
+mod tpm_device_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn dropping_inactive_device_closes_socket_fd() {
+        let _path_dev = TpmDevice::new_unixstream_path(Path::new("/tmp/swtpm.sock")).unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let fd_dev = TpmDevice::new_unixstream_fd(OwnedFd::from(client)).unwrap();
         drop(fd_dev);
         let mut buf = [0u8; 1];
         assert_eq!(peer.read(&mut buf).unwrap(), 0);
