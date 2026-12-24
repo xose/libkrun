@@ -432,6 +432,19 @@ fn create_gpio_node<T: DeviceInfoForFDT + Clone + Debug>(
     Ok(())
 }
 
+fn create_tpm_node<T: DeviceInfoForFDT + Clone + Debug>(
+    fdt: &mut FdtWriter,
+    dev_info: &T,
+) -> Result<()> {
+    let tpm_reg_prop = generate_prop64(&[dev_info.addr(), dev_info.length()]);
+    let tpm_node = fdt.begin_node(&format!("tpm_tis@{:x}", dev_info.addr()))?;
+    fdt.property_string("compatible", "tcg,tpm-tis-mmio")?;
+    fdt.property("reg", &tpm_reg_prop)?;
+    fdt.end_node(tpm_node)?;
+
+    Ok(())
+}
+
 fn create_uefi_vars_node<T: DeviceInfoForFDT + Clone + Debug>(
     fdt: &mut FdtWriter,
     dev_info: &T,
@@ -471,6 +484,7 @@ fn create_devices_node<T: DeviceInfoForFDT + Clone + Debug>(
             DeviceType::Gpio => create_gpio_node(fdt, info)?,
             DeviceType::RTC => create_rtc_node(fdt, info)?,
             DeviceType::Serial => create_serial_node(fdt, info)?,
+            DeviceType::Tpm => create_tpm_node(fdt, info)?,
             DeviceType::UefiVars => create_uefi_vars_node(fdt, info)?,
             DeviceType::Virtio(_) => {
                 ordered_virtio_device.push(info);
@@ -698,5 +712,106 @@ mod tests {
             props.get(&(dev_path, "reg".to_string())).unwrap(),
             &generate_prop32(&[0, 0x20])
         );
+    }
+
+    #[test]
+    fn tpm_fdt_node_emits_tis_mmio_and_coexists_with_uefi_vars() {
+        #[derive(Clone, Debug)]
+        struct FixedDeviceInfo {
+            addr: u64,
+            length: u64,
+        }
+
+        impl DeviceInfoForFDT for FixedDeviceInfo {
+            fn addr(&self) -> u64 {
+                self.addr
+            }
+            fn irq(&self) -> u32 {
+                0
+            }
+            fn length(&self) -> u64 {
+                self.length
+            }
+        }
+
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        let uefi_info = FixedDeviceInfo {
+            addr: 0x0a00_5000,
+            length: 0x1000,
+        };
+        let tpm_info = FixedDeviceInfo {
+            addr: 0x0a00_6000,
+            length: 0x5000,
+        };
+        create_devices_node(
+            &mut fdt,
+            &[
+                (DeviceType::UefiVars, uefi_info),
+                (DeviceType::Tpm, tpm_info),
+            ],
+        )
+        .unwrap();
+        fdt.end_node(root).unwrap();
+        let dtb = fdt.finish().unwrap();
+
+        const FDT_BEGIN_NODE: u32 = 1;
+        const FDT_END_NODE: u32 = 2;
+        const FDT_PROP: u32 = 3;
+        const FDT_NOP: u32 = 4;
+        const FDT_END: u32 = 9;
+
+        let mut off = read_be_u32(&dtb, 8) as usize;
+        let strings_off = read_be_u32(&dtb, 12) as usize;
+        let mut path: Vec<String> = Vec::new();
+        let mut props: HashMap<(String, String), Vec<u8>> = HashMap::new();
+
+        loop {
+            let token = read_be_u32(&dtb, off);
+            off += 4;
+            match token {
+                FDT_BEGIN_NODE => {
+                    let end = dtb[off..].iter().position(|&b| b == 0).unwrap();
+                    let name = std::str::from_utf8(&dtb[off..off + end]).unwrap();
+                    path.push(name.to_string());
+                    off += (end + 1 + 3) & !3;
+                }
+                FDT_END_NODE => {
+                    path.pop();
+                }
+                FDT_PROP => {
+                    let len = read_be_u32(&dtb, off) as usize;
+                    let nameoff = read_be_u32(&dtb, off + 4) as usize;
+                    off += 8;
+                    let val = dtb[off..off + len].to_vec();
+                    off += (len + 3) & !3;
+
+                    let s_start = strings_off + nameoff;
+                    let s_end = dtb[s_start..].iter().position(|&b| b == 0).unwrap();
+                    let prop_name =
+                        std::str::from_utf8(&dtb[s_start..s_start + s_end]).unwrap();
+                    props.insert((path.join("/"), prop_name.to_string()), val);
+                }
+                FDT_NOP => {}
+                FDT_END => break,
+                other => panic!("unexpected FDT token: {other:#x}"),
+            }
+        }
+
+        let tpm_path = "/tpm_tis@a006000".to_string();
+        assert_eq!(
+            props
+                .get(&(tpm_path.clone(), "compatible".to_string()))
+                .unwrap(),
+            b"tcg,tpm-tis-mmio\0"
+        );
+        assert_eq!(
+            props.get(&(tpm_path, "reg".to_string())).unwrap(),
+            &generate_prop64(&[0x0a00_6000, 0x5000])
+        );
+        assert!(props.contains_key(&(
+            "/platform-bus@a005000/qemu-uefi-vars@0".to_string(),
+            "compatible".to_string()
+        )));
     }
 }
