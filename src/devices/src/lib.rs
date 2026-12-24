@@ -53,6 +53,9 @@ pub enum DeviceType {
     /// Device Type: RTC.
     #[cfg(target_arch = "aarch64")]
     RTC,
+    /// Device Type: QEMU UEFI variable store.
+    #[cfg(target_arch = "aarch64")]
+    UefiVars,
 }
 
 impl fmt::Display for DeviceType {

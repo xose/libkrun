@@ -32,6 +32,8 @@ mod kvmgicv3;
 mod kvmioapic;
 #[cfg(target_arch = "aarch64")]
 mod rtc_pl031;
+#[cfg(all(unix, target_arch = "aarch64"))]
+mod uefi_vars;
 #[cfg(target_os = "macos")]
 mod vcpu;
 #[cfg(target_arch = "x86_64")]
@@ -83,6 +85,8 @@ pub use self::kvmioapic::KvmIoapic;
 #[cfg(target_arch = "aarch64")]
 pub use self::rtc_pl031::RTC;
 pub use self::serial::Serial;
+#[cfg(all(unix, target_arch = "aarch64"))]
+pub use self::uefi_vars::{UEFI_VARS_REGS_SIZE, UefiVars, UefiVarsBackend, UefiVarsError};
 #[cfg(target_os = "macos")]
 pub use self::vcpu::VcpuList;
 #[cfg(target_arch = "x86_64")]

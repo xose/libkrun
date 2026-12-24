@@ -10,6 +10,7 @@ use std::{io, result};
 
 use crate::DeviceType;
 use crate::legacy::IrqChip;
+use crate::legacy::UEFI_VARS_REGS_SIZE;
 use crate::legacy::gic::GICDevice;
 use arch::aarch64::layout::{GTIMER_HYP, GTIMER_PHYS, GTIMER_SEC, GTIMER_VIRT};
 use arch::{ArchMemoryInfo, InitrdConfig};
@@ -431,6 +432,33 @@ fn create_gpio_node<T: DeviceInfoForFDT + Clone + Debug>(
     Ok(())
 }
 
+fn create_uefi_vars_node<T: DeviceInfoForFDT + Clone + Debug>(
+    fdt: &mut FdtWriter,
+    dev_info: &T,
+) -> Result<()> {
+    let addr = dev_info.addr();
+    let bus_size = dev_info.length() as u32;
+
+    // EDK2's VirtMmCommunicationDxe (QemuFdt.c) requires qemu,uefi-vars to be a child
+    // of a qemu,platform simple-bus node with 1-cell child address/size and a 4-cell ranges property.
+    let platform_node = fdt.begin_node(&format!("platform-bus@{addr:x}"))?;
+    fdt.property("compatible", b"qemu,platform\0simple-bus\0")?;
+    fdt.property_u32("#address-cells", 1)?;
+    fdt.property_u32("#size-cells", 1)?;
+    let ranges = generate_prop32(&[0, (addr >> 32) as u32, addr as u32, bus_size]);
+    fdt.property("ranges", &ranges)?;
+
+    let uefi_vars_node = fdt.begin_node("qemu-uefi-vars@0")?;
+    fdt.property_string("compatible", "qemu,uefi-vars")?;
+    let reg = generate_prop32(&[0, UEFI_VARS_REGS_SIZE as u32]);
+    fdt.property("reg", &reg)?;
+    fdt.end_node(uefi_vars_node)?;
+
+    fdt.end_node(platform_node)?;
+
+    Ok(())
+}
+
 fn create_devices_node<T: DeviceInfoForFDT + Clone + Debug>(
     fdt: &mut FdtWriter,
     dev_info: &[(DeviceType, T)],
@@ -443,6 +471,7 @@ fn create_devices_node<T: DeviceInfoForFDT + Clone + Debug>(
             DeviceType::Gpio => create_gpio_node(fdt, info)?,
             DeviceType::RTC => create_rtc_node(fdt, info)?,
             DeviceType::Serial => create_serial_node(fdt, info)?,
+            DeviceType::UefiVars => create_uefi_vars_node(fdt, info)?,
             DeviceType::Virtio(_) => {
                 ordered_virtio_device.push(info);
             }
@@ -574,6 +603,100 @@ mod tests {
         assert_ne!(
             kaslr1, kaslr2,
             "kaslr-seed should be freshly generated per FDT"
+        );
+    }
+
+    #[test]
+    fn uefi_vars_fdt_node_matches_qemu_platform_bus_layout() {
+        #[derive(Clone, Debug)]
+        struct FixedDeviceInfo {
+            addr: u64,
+            length: u64,
+        }
+
+        impl DeviceInfoForFDT for FixedDeviceInfo {
+            fn addr(&self) -> u64 {
+                self.addr
+            }
+            fn irq(&self) -> u32 {
+                0
+            }
+            fn length(&self) -> u64 {
+                self.length
+            }
+        }
+
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        let info = FixedDeviceInfo {
+            addr: 0x0a00_5000,
+            length: 0x1000,
+        };
+        create_devices_node(&mut fdt, &[(DeviceType::UefiVars, info)]).unwrap();
+        fdt.end_node(root).unwrap();
+        let dtb = fdt.finish().unwrap();
+
+        const FDT_BEGIN_NODE: u32 = 1;
+        const FDT_END_NODE: u32 = 2;
+        const FDT_PROP: u32 = 3;
+        const FDT_NOP: u32 = 4;
+        const FDT_END: u32 = 9;
+
+        let mut off = read_be_u32(&dtb, 8) as usize;
+        let strings_off = read_be_u32(&dtb, 12) as usize;
+        let mut path: Vec<String> = Vec::new();
+        let mut props: HashMap<(String, String), Vec<u8>> = HashMap::new();
+
+        loop {
+            let token = read_be_u32(&dtb, off);
+            off += 4;
+            match token {
+                FDT_BEGIN_NODE => {
+                    let end = dtb[off..].iter().position(|&b| b == 0).unwrap();
+                    let name = std::str::from_utf8(&dtb[off..off + end]).unwrap();
+                    path.push(name.to_string());
+                    off += (end + 1 + 3) & !3;
+                }
+                FDT_END_NODE => {
+                    path.pop();
+                }
+                FDT_PROP => {
+                    let len = read_be_u32(&dtb, off) as usize;
+                    let nameoff = read_be_u32(&dtb, off + 4) as usize;
+                    off += 8;
+                    let val = dtb[off..off + len].to_vec();
+                    off += (len + 3) & !3;
+
+                    let s_start = strings_off + nameoff;
+                    let s_end = dtb[s_start..].iter().position(|&b| b == 0).unwrap();
+                    let prop_name =
+                        std::str::from_utf8(&dtb[s_start..s_start + s_end]).unwrap();
+                    props.insert((path.join("/"), prop_name.to_string()), val);
+                }
+                FDT_NOP => {}
+                FDT_END => break,
+                other => panic!("unexpected FDT token: {other:#x}"),
+            }
+        }
+
+        let bus_path = "/platform-bus@a005000".to_string();
+        assert_eq!(
+            props.get(&(bus_path.clone(), "compatible".to_string())).unwrap(),
+            b"qemu,platform\0simple-bus\0"
+        );
+        assert_eq!(
+            props.get(&(bus_path.clone(), "ranges".to_string())).unwrap(),
+            &generate_prop32(&[0, 0, 0x0a00_5000, 0x1000])
+        );
+
+        let dev_path = "/platform-bus@a005000/qemu-uefi-vars@0".to_string();
+        assert_eq!(
+            props.get(&(dev_path.clone(), "compatible".to_string())).unwrap(),
+            b"qemu,uefi-vars\0"
+        );
+        assert_eq!(
+            props.get(&(dev_path, "reg".to_string())).unwrap(),
+            &generate_prop32(&[0, 0x20])
         );
     }
 }
