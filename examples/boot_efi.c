@@ -56,6 +56,7 @@ static void print_help(char *const name)
         "OPTIONS: \n"
         "        -h    --help                    Show help\n"
         "              --passt-socket=PATH       Connect to passt socket at PATH\n"
+        "              --tpm-socket=PATH         Connect to swtpm control socket at PATH\n"
         "              --uefi-vars-socket=PATH   Connect to uefi-vars helper socket at PATH\n"
         "\n"
         "EFI_FW: path to the EFI firmware to be loaded\n"
@@ -67,6 +68,7 @@ static void print_help(char *const name)
 static const struct option long_options[] = {
     { "help", no_argument, NULL, 'h' },
     { "passt-socket", required_argument, NULL, 'P' },
+    { "tpm-socket", required_argument, NULL, 'T' },
     { "uefi-vars-socket", required_argument, NULL, 'U' },
     { NULL, 0, NULL, 0 }
 };
@@ -74,6 +76,7 @@ static const struct option long_options[] = {
 struct cmdline {
     bool show_help;
     char const *passt_socket_path;
+    char const *tpm_socket_path;
     char const *uefi_vars_socket_path;
     char const *efi_fw;
     char const *disk_image;
@@ -87,6 +90,7 @@ bool parse_cmdline(int argc, char *const argv[], struct cmdline *cmdline)
     *cmdline = (struct cmdline){
         .show_help = false,
         .passt_socket_path = "/tmp/network.sock",
+        .tpm_socket_path = NULL,
         .uefi_vars_socket_path = NULL,
         .efi_fw = NULL,
         .disk_image = NULL,
@@ -102,6 +106,9 @@ bool parse_cmdline(int argc, char *const argv[], struct cmdline *cmdline)
             return true;
         case 'P':
             cmdline->passt_socket_path = optarg;
+            break;
+        case 'T':
+            cmdline->tpm_socket_path = optarg;
             break;
         case 'U':
             cmdline->uefi_vars_socket_path = optarg;
@@ -241,6 +248,11 @@ int main(int argc, char *const argv[])
     }
 
 #if defined(__aarch64__)
+    if (cmdline.tpm_socket_path) {
+        CHECK(KrunTpmDevice tpm = krun_tpm_device_new_unixstream_path(
+            KRUN_PATH(cmdline.tpm_socket_path), &krun_err));
+        krun_mmio_device_manager_add(devices, tpm);
+    }
     if (cmdline.uefi_vars_socket_path) {
         CHECK(KrunUefiVarsDevice uefi_vars = krun_uefi_vars_device_new_unixstream_path(
             KRUN_PATH(cmdline.uefi_vars_socket_path), &krun_err));
