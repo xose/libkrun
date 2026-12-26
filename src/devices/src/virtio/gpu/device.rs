@@ -1,15 +1,18 @@
 use std::io::Write;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
+use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
 
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, QueueConfig, VirtioDevice,
-    VirtioShmRegion, fs::ExportTable,
+    VirtioShmRegion, VmmExitObserver, fs::ExportTable,
 };
+use super::GpuError;
 use super::defs;
 use super::defs::uapi;
 use super::defs::uapi::virtio_gpu_config;
@@ -40,12 +43,14 @@ pub struct Gpu<F> {
     pub(crate) device_state: DeviceState,
     shm_region: Option<DeviceShm>,
     num_capsets: u32,
-    backend_config: Option<GpuBackendConfig>,
+    backend_config: GpuBackendConfig,
     #[cfg(target_os = "macos")]
     map_sender: Sender<WorkerMessage>,
     export_table: Option<ExportTable>,
     num_scanouts: u32,
     display_backend: Option<F>,
+    worker_thread: Option<JoinHandle<F>>,
+    worker_stopfd: EventFd,
     blob_alignment: u32,
 }
 
@@ -62,16 +67,37 @@ impl<F: DisplayBackend + 'static> Gpu<F> {
             device_state: DeviceState::Inactive,
             shm_region: None,
             num_capsets: backend_config.capset_mask.count_ones(),
-            backend_config: Some(backend_config),
+            backend_config,
             #[cfg(target_os = "macos")]
             map_sender,
             export_table: None,
             num_scanouts,
             display_backend: Some(display_backend),
+            worker_thread: None,
+            worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(GpuError::EventFd)?,
             // Blobs are mapped into the guest in host pages, which can be
             // larger than the guest's (16 KiB on Apple silicon).
             blob_alignment: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32,
         })
+    }
+
+    fn stop_worker(&mut self) -> bool {
+        if let Some(worker_thread) = self.worker_thread.take() {
+            if let Err(e) = self.worker_stopfd.write(1) {
+                error!("Failed to stop gpu worker: {e}");
+            }
+            match worker_thread.join() {
+                Ok(display_backend) => {
+                    self.display_backend = Some(display_backend);
+                }
+                Err(e) => {
+                    error!("Failed to join gpu worker: {e:?}");
+                    return false;
+                }
+            }
+            let _ = self.worker_stopfd.read();
+        }
+        true
     }
 
     pub fn id(&self) -> &str {
@@ -229,24 +255,30 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
 
         let backend_config = self
             .backend_config
-            .take()
-            .ok_or(ActivateError::BadActivate)?;
+            .try_clone()
+            .map_err(|_| ActivateError::BadActivate)?;
+
+        let stop_evt = self
+            .worker_stopfd
+            .try_clone()
+            .map_err(|_| ActivateError::BadActivate)?;
 
         // cursor queue not used by worker
         let worker = Worker::new(
             control_q,
+            stop_evt,
             mem.clone(),
             interrupt.clone(),
             shm_region,
             #[cfg(target_os = "macos")]
             self.map_sender.clone(),
-            self.export_table.take(),
+            self.export_table.clone(),
             self.num_scanouts,
             self.display_backend
                 .take()
                 .ok_or(ActivateError::BadActivate)?,
         );
-        worker.run(backend_config);
+        self.worker_thread = Some(worker.run(backend_config));
 
         self.device_state = DeviceState::Activated(mem, interrupt);
 
@@ -257,9 +289,31 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
         self.device_state.is_activated()
     }
 
+    fn reset(&mut self) -> bool {
+        let stopped = self.stop_worker();
+        self.acked_features = 0;
+        self.device_state = DeviceState::Inactive;
+        stopped
+    }
+
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
         debug!("virtio_gpu: GET_shm_region");
         self.shm_region.as_ref().map(|shm| &shm.region)
+    }
+}
+
+impl<F: DisplayBackend + 'static> VmmExitObserver for Gpu<F> {
+    fn on_vmm_exit(&mut self) {
+        self.stop_worker();
+    }
+}
+
+impl<F> Drop for Gpu<F> {
+    fn drop(&mut self) {
+        if let Some(worker_thread) = self.worker_thread.take() {
+            let _ = self.worker_stopfd.write(1);
+            let _ = worker_thread.join();
+        }
     }
 }
 
@@ -286,5 +340,45 @@ mod tests {
         gpu.read_config(16, &mut data);
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
         assert_eq!(u32::from_le_bytes(data), page_size);
+    }
+
+    #[test]
+    fn reset_restarts_worker_and_preserves_display_backend() {
+        use crate::legacy::DummyIrqChip;
+        use crate::virtio::Queue;
+        use vm_memory::GuestAddress;
+
+        let mut gpu = Gpu::new(
+            GpuBackendConfig::default(),
+            0,
+            NoopDisplayBackend,
+            #[cfg(target_os = "macos")]
+            crossbeam_channel::unbounded().0,
+        )
+        .unwrap();
+        gpu.set_shm_region(VirtioShmRegion {
+            host_addr: 0,
+            guest_addr: 0,
+            size: 0x1000,
+        });
+
+        for _ in 0..2 {
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+            let interrupt =
+                InterruptTransport::new(DummyIrqChip::new().into(), "gpu-test".into()).unwrap();
+            let queues = QUEUE_CONFIG
+                .iter()
+                .map(|cfg| {
+                    DeviceQueue::new(
+                        Queue::new(cfg.size),
+                        Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+                    )
+                })
+                .collect();
+            gpu.activate(mem, interrupt, queues).unwrap();
+            assert!(gpu.is_activated());
+            assert!(gpu.reset());
+            assert!(!gpu.is_activated());
+        }
     }
 }

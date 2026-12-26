@@ -2212,6 +2212,7 @@ fn attach_gpu(backend: impl DisplayBackend + 'static) -> AttachGpu {
             inner.lock().unwrap().set_export_table(table);
         }
 
+        ctx.push_exit_observer(inner.clone());
         ctx.register(inner)
     })
 }

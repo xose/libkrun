@@ -1,9 +1,9 @@
 use std::io::Read;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
 
 #[cfg(target_os = "macos")]
@@ -29,8 +29,12 @@ use crate::virtio::{DeviceShm, InterruptTransport};
 use krun_display::DisplayBackend;
 use krun_display::Rect;
 
+const CONTROL_EVT: u64 = 1;
+const STOP_EVT: u64 = 2;
+
 pub struct Worker<F> {
     control_evt: EventFd,
+    stop_evt: EventFd,
     control_queue: Arc<Mutex<VirtQueue>>,
     mem: GuestMemoryMmap,
     interrupt: InterruptTransport,
@@ -46,6 +50,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         control_q: DeviceQueue,
+        stop_evt: EventFd,
         mem: GuestMemoryMmap,
         interrupt: InterruptTransport,
         shm_region: DeviceShm,
@@ -54,16 +59,11 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         num_scanouts: u32,
         display_backend: F,
     ) -> Self {
-        // Clone the eventfd so we have our own file description, then set it to blocking mode.
         let control_evt = control_q.event.try_clone().unwrap();
-        // SAFETY: control_evt is valid for the duration of the fcntl calls.
-        let fd = unsafe { BorrowedFd::borrow_raw(control_evt.as_raw_fd()) };
-        let flags =
-            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
-        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
 
         Self {
             control_evt,
+            stop_evt,
             control_queue: Arc::new(Mutex::new(control_q.queue)),
             mem,
             interrupt,
@@ -76,14 +76,14 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         }
     }
 
-    pub fn run(self, backend_config: GpuBackendConfig) {
+    pub fn run(self, backend_config: GpuBackendConfig) -> JoinHandle<F> {
         thread::Builder::new()
             .name("gpu worker".into())
             .spawn(|| self.work(backend_config))
-            .unwrap();
+            .unwrap()
     }
 
-    fn work(mut self, backend_config: GpuBackendConfig) {
+    fn work(mut self, backend_config: GpuBackendConfig) -> F {
         let mut virtio_gpu = VirtioGpu::new(
             self.mem.clone(),
             self.control_queue.clone(),
@@ -96,17 +96,65 @@ impl<F: DisplayBackend + 'static> Worker<F> {
             &mut self.display_backend,
         );
 
-        loop {
-            if let Err(e) = self.control_evt.read() {
-                error!("Failed to read control_evt: {e:?}");
-                continue;
+        let mut epoll = match Epoll::new() {
+            Ok(ep) => ep,
+            Err(e) => {
+                error!("virtio_gpu: failed to create epoll: {e:?}");
+                virtio_gpu.shutdown();
+                return self.display_backend;
             }
-            if self.process_queue(&mut virtio_gpu, &self.control_queue.clone())
-                && let Err(e) = self.interrupt.try_signal_used_queue()
-            {
+        };
+
+        for (fd, token) in [
+            (self.control_evt.as_raw_fd(), CONTROL_EVT),
+            (self.stop_evt.as_raw_fd(), STOP_EVT),
+        ] {
+            if let Err(e) = epoll.ctl(
+                ControlOperation::Add,
+                fd,
+                &EpollEvent::new(EventSet::IN, token),
+            ) {
+                error!("virtio_gpu: epoll_ctl failed: {e:?}");
+                virtio_gpu.shutdown();
+                return self.display_backend;
+            }
+        }
+
+        let mut events = vec![EpollEvent::default(); 8];
+        'event_loop: loop {
+            let num_events = match epoll.wait(events.len(), -1, &mut events) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    error!("virtio_gpu: epoll wait failed: {e:?}");
+                    break;
+                }
+            };
+
+            let mut signal_irq = false;
+            for event in &events[..num_events] {
+                match event.data() {
+                    STOP_EVT => {
+                        let _ = self.stop_evt.read();
+                        break 'event_loop;
+                    }
+                    CONTROL_EVT => {
+                        while self.control_evt.read().is_ok() {}
+                        if self.process_queue(&mut virtio_gpu, &self.control_queue.clone()) {
+                            signal_irq = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if signal_irq && let Err(e) = self.interrupt.try_signal_used_queue() {
                 error!("Error signaling queue: {e:?}");
             }
         }
+
+        virtio_gpu.shutdown();
+        drop(virtio_gpu);
+        self.display_backend
     }
 
     fn process_gpu_command(

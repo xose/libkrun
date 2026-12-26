@@ -82,6 +82,23 @@ impl GpuBackendConfig {
         self.render_server_fd = fd;
     }
 
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            capset_mask: self.capset_mask,
+            use_egl: self.use_egl,
+            use_gles: self.use_gles,
+            use_surfaceless: self.use_surfaceless,
+            use_render_server: self.use_render_server,
+            render_server_fd: self
+                .render_server_fd
+                .as_ref()
+                .map(OwnedFd::try_clone)
+                .transpose()?,
+            #[cfg(target_os = "linux")]
+            paths: self.paths.clone(),
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub fn set_cross_domain_channel_path(
         &mut self,
@@ -508,6 +525,26 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
     pub fn force_ctx_0(&self) {
         self.rutabaga.force_ctx_0()
+    }
+
+    /// Tear down active scanouts and external resource mappings on device reset/exit.
+    pub(crate) fn shutdown(&mut self) {
+        for (scanout_id, scanout) in self.scanouts.iter_mut().enumerate() {
+            if scanout.take().is_some() {
+                if let Err(e) = self.display_context.disable_scanout(scanout_id as u32) {
+                    debug!("virtio_gpu: disable_scanout({scanout_id}) on shutdown: {e:?}");
+                }
+            }
+        }
+        let resource_ids: Vec<u32> = self.resources.keys().copied().collect();
+        for resource_id in resource_ids {
+            if let Some(resource) = self.resources.remove(&resource_id) {
+                if resource.rutabaga_external_mapping {
+                    let _ = self.rutabaga.unmap(resource_id);
+                }
+                let _ = self.rutabaga.unref_resource(resource_id);
+            }
+        }
     }
 
     /// Creates a 3D resource with the given properties and resource_id.
