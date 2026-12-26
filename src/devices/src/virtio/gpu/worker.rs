@@ -31,11 +31,14 @@ use krun_display::Rect;
 
 const CONTROL_EVT: u64 = 1;
 const STOP_EVT: u64 = 2;
+const CURSOR_EVT: u64 = 3;
 
 pub struct Worker<F> {
     control_evt: EventFd,
+    cursor_evt: EventFd,
     stop_evt: EventFd,
     control_queue: Arc<Mutex<VirtQueue>>,
+    cursor_queue: VirtQueue,
     mem: GuestMemoryMmap,
     interrupt: InterruptTransport,
     shm_region: DeviceShm,
@@ -50,6 +53,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         control_q: DeviceQueue,
+        cursor_q: DeviceQueue,
         stop_evt: EventFd,
         mem: GuestMemoryMmap,
         interrupt: InterruptTransport,
@@ -60,11 +64,14 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         display_backend: F,
     ) -> Self {
         let control_evt = control_q.event.try_clone().unwrap();
+        let cursor_evt = cursor_q.event.try_clone().unwrap();
 
         Self {
             control_evt,
+            cursor_evt,
             stop_evt,
             control_queue: Arc::new(Mutex::new(control_q.queue)),
+            cursor_queue: cursor_q.queue,
             mem,
             interrupt,
             shm_region,
@@ -107,6 +114,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
 
         for (fd, token) in [
             (self.control_evt.as_raw_fd(), CONTROL_EVT),
+            (self.cursor_evt.as_raw_fd(), CURSOR_EVT),
             (self.stop_evt.as_raw_fd(), STOP_EVT),
         ] {
             if let Err(e) = epoll.ctl(
@@ -144,6 +152,12 @@ impl<F: DisplayBackend + 'static> Worker<F> {
                             signal_irq = true;
                         }
                     }
+                    CURSOR_EVT => {
+                        while self.cursor_evt.read().is_ok() {}
+                        if self.drain_cursor_queue() {
+                            signal_irq = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -155,6 +169,19 @@ impl<F: DisplayBackend + 'static> Worker<F> {
         virtio_gpu.shutdown();
         drop(virtio_gpu);
         self.display_backend
+    }
+
+    /// Acknowledge cursor queue descriptors so guests submitting cursor plane
+    /// commands do not exhaust `cursor_q` and deadlock DRM atomic commits.
+    fn drain_cursor_queue(&mut self) -> bool {
+        let mut used_any = false;
+        while let Some(head) = self.cursor_queue.pop(&self.mem) {
+            if let Err(e) = self.cursor_queue.add_used(&self.mem, head.index, 0) {
+                error!("failed to add used cursor descriptor: {e:?}");
+            }
+            used_any = true;
+        }
+        used_any
     }
 
     fn process_gpu_command(

@@ -240,7 +240,7 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        let [control_q, _cursor_q]: [_; defs::NUM_QUEUES] = queues.try_into().map_err(|_| {
+        let [control_q, cursor_q]: [_; defs::NUM_QUEUES] = queues.try_into().map_err(|_| {
             error!(
                 "Cannot perform activate. Expected {} queue(s)",
                 defs::NUM_QUEUES
@@ -263,9 +263,9 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
             .try_clone()
             .map_err(|_| ActivateError::BadActivate)?;
 
-        // cursor queue not used by worker
         let worker = Worker::new(
             control_q,
+            cursor_q,
             stop_evt,
             mem.clone(),
             interrupt.clone(),
